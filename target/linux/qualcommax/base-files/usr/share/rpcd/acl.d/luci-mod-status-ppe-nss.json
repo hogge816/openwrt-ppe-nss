@@ -1,0 +1,10 @@
+{
+	"luci-mod-status-ppe-nss": {
+		"description": "Grant read access to PPE/NSS hardware offload status and connection counts",
+		"read": {
+			"ubus": {
+				"luci.ppe_nss": [ "getStatus" ]
+			}
+		}
+	}
+}

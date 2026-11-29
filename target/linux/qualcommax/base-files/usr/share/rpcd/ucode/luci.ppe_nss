@@ -1,0 +1,214 @@
+#!/usr/bin/ucode
+
+'use strict';
+
+import { access, lsdir, open, popen, readfile } from 'fs';
+import { cursor } from 'uci';
+
+function read_trim(path) {
+	let v = readfile(path);
+	return v != null ? trim(v) : null;
+}
+
+function get_cpu_usage() {
+	let fd = popen('top -bn1');
+	if (!fd)
+		return null;
+
+	let usage = null;
+	for (let line = fd.read('line'); length(line); line = fd.read('line')) {
+		let m = match(line, /^CPU:[ \t]+([0-9]+%)[ \t]+usr[ \t]+([0-9]+%)[ \t]+sys/);
+		if (m) {
+			usage = `USR: ${m[1]} SYS: ${m[2]}`;
+			break;
+		}
+	}
+	fd.close();
+	return usage;
+}
+
+function get_temperatures() {
+	let zones = lsdir('/sys/class/thermal');
+	if (!zones)
+		return null;
+
+	let max_cpu = null, max_nss = null, max_wifi = null;
+
+	for (let z in zones) {
+		if (!match(z, /^thermal_zone[0-9]+$/))
+			continue;
+
+		let type = read_trim(`/sys/class/thermal/${z}/type`);
+		let raw = read_trim(`/sys/class/thermal/${z}/temp`);
+		if (!type || !raw || !match(raw, /^-?[0-9]+$/))
+			continue;
+
+		let t = int(raw);
+		if (t <= 0)
+			continue;
+
+		if (match(type, /^(cpu|cluster)/i)) {
+			if (max_cpu == null || t > max_cpu)
+				max_cpu = t;
+		} else if (match(type, /^nss/i)) {
+			if (max_nss == null || t > max_nss)
+				max_nss = t;
+		} else if (match(type, /^wcss/i)) {
+			if (max_wifi == null || t > max_wifi)
+				max_wifi = t;
+		}
+	}
+
+	let parts = [];
+	if (max_cpu != null)
+		push(parts, sprintf('CPU: %.1f°C', max_cpu / 1000.0));
+	if (max_nss != null)
+		push(parts, sprintf('NSS: %.1f°C', max_nss / 1000.0));
+	if (max_wifi != null)
+		push(parts, sprintf('WiFi: %.1f°C', max_wifi / 1000.0));
+
+	return length(parts) ? join(' / ', parts) : null;
+}
+
+function get_ppe_status(u) {
+	let dbg = lsdir('/sys/kernel/debug');
+	let ppe_dir = null;
+
+	if (dbg) {
+		for (let d in dbg) {
+			if (access(`/sys/kernel/debug/${d}/offload`) &&
+			    access(`/sys/kernel/debug/${d}/flows`)) {
+				ppe_dir = `/sys/kernel/debug/${d}`;
+				break;
+			}
+		}
+	}
+
+	if (!ppe_dir)
+		return { present: false };
+
+	let fo = null, fh = null;
+	u.foreach('firewall', 'defaults', s => {
+		if (fo == null) {
+			fo = s.flow_offloading;
+			fh = s.flow_offloading_hw;
+		}
+	});
+
+	let offloaded = 0, live_entries = 0;
+	let fd = open(`${ppe_dir}/offload`, 'r');
+	if (fd) {
+		for (let line = fd.read('line'); length(line); line = fd.read('line')) {
+			let m = match(line, /^([a-z0-9_]+)[ \t]+([0-9]+)/);
+			if (!m)
+				continue;
+			if (m[1] == 'offloaded')
+				offloaded = int(m[2]);
+			else if (m[1] == 'live_entries')
+				live_entries = int(m[2]);
+		}
+		fd.close();
+	}
+
+	let ipv4 = 0, ipv6 = 0;
+	fd = open(`${ppe_dir}/flows`, 'r');
+	if (fd) {
+		for (let line = fd.read('line'); length(line); line = fd.read('line')) {
+			let m = match(line, /^[0-9]+[ \t]+(ipv[46])[ \t]+/);
+			if (!m)
+				continue;
+			if (m[1] == 'ipv4')
+				ipv4++;
+			else if (m[1] == 'ipv6')
+				ipv6++;
+		}
+		fd.close();
+	}
+
+	return {
+		present: true,
+		enabled: (fo == '1' && fh == '1'),
+		ipv4: ipv4,
+		ipv6: ipv6,
+		active: ipv4 + ipv6,
+		live_entries: live_entries,
+		offloaded: offloaded
+	};
+}
+
+function get_nss_status(u) {
+	let dbg = lsdir('/sys/kernel/debug');
+	let nss_dir = null;
+
+	if (dbg) {
+		for (let d in dbg) {
+			if (match(d, /\.nss$/) && access(`/sys/kernel/debug/${d}/boot`)) {
+				nss_dir = `/sys/kernel/debug/${d}`;
+				break;
+			}
+		}
+	}
+
+	let offload_cfg = u.get('nss-wifi', 'general', 'offload');
+	let fw_cfg = u.get('nss-wifi', 'general', 'firmware') || '';
+	let ath_param = read_trim('/sys/module/ath11k/parameters/nss_offload');
+	let ath_offload = (ath_param == 'Y' || ath_param == '1');
+
+	if (!nss_dir && offload_cfg == null)
+		return { present: false };
+
+	let running = nss_dir ? (read_trim(`${nss_dir}/boot`) == '1') : false;
+	let ipv4 = 0, ipv6 = 0, bridged = 0, pushed = 0;
+
+	if (nss_dir && running) {
+		let fd = open(`${nss_dir}/flows`, 'r');
+		if (fd) {
+			for (let line = fd.read('line'); length(line); line = fd.read('line')) {
+				let mb = match(line, /^bound[ \t]+[0-9]+[ \t]+pushed[ \t]+([0-9]+)/);
+				if (mb) {
+					pushed = int(mb[1]);
+					continue;
+				}
+				let m = match(line, /^proto[ \t]+[0-9]+[ \t]+(v[46])( bridged)?[ \t]+.* installed 1 /);
+				if (m) {
+					if (m[1] == 'v4')
+						ipv4++;
+					else
+						ipv6++;
+					if (m[2])
+						bridged++;
+				}
+			}
+			fd.close();
+		}
+	}
+
+	return {
+		present: true,
+		enabled: (offload_cfg == '1'),
+		running: running,
+		ath_offload: ath_offload,
+		firmware: fw_cfg,
+		ipv4: ipv4,
+		ipv6: ipv6,
+		active: ipv4 + ipv6,
+		bridged: bridged,
+		pushed: pushed
+	};
+}
+
+const methods = {
+	getStatus: {
+		call: function() {
+			let u = cursor();
+			return {
+				cpu_usage: get_cpu_usage(),
+				temp: get_temperatures(),
+				ppe: get_ppe_status(u),
+				nss: get_nss_status(u)
+			};
+		}
+	}
+};
+
+return { 'luci.ppe_nss': methods };
